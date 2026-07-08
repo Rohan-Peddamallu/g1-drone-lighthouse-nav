@@ -27,8 +27,7 @@ from cflib.crazyflie.syncCrazyflie import SyncCrazyflie
 # 'radio://0/80/2M/E7E7E7E710' matches the URI used in the lab's existing
 # fly_LQR.py / debug_axis.py scripts -- confirm it's still correct for your
 # specific drone before relying on it.
-CRAZYFLIE_URI = 'radio://0/80/2M/E7E7E7E710'
-
+CRAZYFLIE_URI = 'radio://0/80/2M/E7E7E7E703'
 
 class CrazyflieLighthousePose:
     """
