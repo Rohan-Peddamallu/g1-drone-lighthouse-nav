@@ -1,0 +1,809 @@
+<title>Turn-Then-Go — G1 Controller Sim</title>
+
+<style>
+  :root {
+    --ground:   #E9ECF0;
+    --surface:  #F7F8FA;
+    --sunken:   #DFE4EA;
+    --ink:      #16202B;
+    --muted:    #5C6A79;
+    --faint:    #8695A5;
+    --rule:     #C6D0DA;
+    --grid:     #D3DAE2;
+    --grid-major: #BCC7D3;
+
+    --signal:   #B0590A;   /* robot + heading + vx */
+    --align:    #4B4FC4;   /* ALIGN phase + wz */
+    --drive:    #0C7566;   /* DRIVE phase */
+    --goal:     #AC2C68;   /* target marker */
+
+    --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+    --font-sans: "Helvetica Neue", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+
+    --r: 3px;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ground:   #10151B;
+      --surface:  #181F27;
+      --sunken:   #0B1015;
+      --ink:      #E2E8EF;
+      --muted:    #93A2B2;
+      --faint:    #64748699;
+      --rule:     #2A3441;
+      --grid:     #222C37;
+      --grid-major: #33404E;
+
+      --signal:   #E2952F;
+      --align:    #8C8FF2;
+      --drive:    #32B49B;
+      --goal:     #E2699E;
+    }
+  }
+
+  :root[data-theme="light"] {
+    --ground: #E9ECF0; --surface: #F7F8FA; --sunken: #DFE4EA;
+    --ink: #16202B; --muted: #5C6A79; --faint: #8695A5;
+    --rule: #C6D0DA; --grid: #D3DAE2; --grid-major: #BCC7D3;
+    --signal: #B0590A; --align: #4B4FC4; --drive: #0C7566; --goal: #AC2C68;
+  }
+
+  :root[data-theme="dark"] {
+    --ground: #10151B; --surface: #181F27; --sunken: #0B1015;
+    --ink: #E2E8EF; --muted: #93A2B2; --faint: #64748699;
+    --rule: #2A3441; --grid: #222C37; --grid-major: #33404E;
+    --signal: #E2952F; --align: #8C8FF2; --drive: #32B49B; --goal: #E2699E;
+  }
+
+  body {
+    background: var(--ground);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 24px 20px 48px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  /* ---- masthead ---- */
+  .masthead {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .masthead h1 {
+    font-family: var(--font-mono);
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    margin: 0;
+  }
+  .masthead p {
+    margin: 4px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+    max-width: 62ch;
+  }
+  .frame-note {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    color: var(--faint);
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  /* ---- layout ---- */
+  .stage {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 300px;
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 900px) {
+    .stage { grid-template-columns: minmax(0, 1fr); }
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-radius: var(--r);
+  }
+
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--rule);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  /* ---- plan view ---- */
+  #plan-panel { display: flex; flex-direction: column; overflow: hidden; }
+  .canvas-holder { position: relative; background: var(--sunken); }
+  canvas { display: block; width: 100%; touch-action: none; }
+  #plan { height: 460px; cursor: crosshair; }
+  #plan.grabbing { cursor: grabbing; }
+  .hint {
+    padding: 7px 12px;
+    border-top: 1px solid var(--rule);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--faint);
+  }
+
+  .badge {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    padding: 3px 9px;
+    border-radius: 2px;
+    border: 1px solid currentColor;
+  }
+  .badge[data-phase="ALIGN"]   { color: var(--align); }
+  .badge[data-phase="DRIVE"]   { color: var(--drive); }
+  .badge[data-phase="ARRIVED"] { color: var(--signal); }
+
+  /* ---- telemetry rail ---- */
+  .rail { display: flex; flex-direction: column; gap: 16px; }
+
+  .readouts { padding: 4px 0; }
+  .row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    padding: 5px 12px;
+  }
+  .row + .row { border-top: 1px solid color-mix(in srgb, var(--rule) 45%, transparent); }
+  .row dt {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .row dd {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+  .row.emph dd { font-size: 14px; font-weight: 600; }
+  .v-signal { color: var(--signal); }
+  .v-align  { color: var(--align); }
+
+  /* ---- controls ---- */
+  .controls { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+  .buttons { display: flex; gap: 6px; }
+  button {
+    flex: 1;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink);
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    padding: 7px 4px;
+    cursor: pointer;
+  }
+  button:hover { background: var(--sunken); border-color: var(--muted); }
+  button:focus-visible { outline: 2px solid var(--signal); outline-offset: 1px; }
+  button[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+
+  .field { display: flex; flex-direction: column; gap: 3px; }
+  .field-top {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+    font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.06em;
+  }
+  .field-top span:first-child { color: var(--muted); text-transform: uppercase; }
+  .field-top output { font-variant-numeric: tabular-nums; }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--signal);
+    background: transparent;
+    cursor: pointer;
+  }
+  input[type="range"]:focus-visible { outline: 2px solid var(--signal); outline-offset: 3px; }
+
+  /* ---- recorder ---- */
+  #trace { height: 132px; }
+  .legend { display: flex; gap: 14px; align-items: center; }
+  .legend i {
+    display: inline-block; width: 14px; height: 2px; margin-right: 5px;
+    vertical-align: middle; border-radius: 1px;
+  }
+
+  /* ---- live command ---- */
+  .cmd { padding: 10px 12px; overflow-x: auto; }
+  .cmd code {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    white-space: pre;
+    color: var(--muted);
+  }
+  .cmd code b { color: var(--ink); font-weight: 600; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; }
+  }
+</style>
+
+<div class="wrap">
+
+  <header class="masthead">
+    <div>
+      <h1>Turn-Then-Go</h1>
+      <p>The G1 autopilot state machine, driven at velocity. It spins in place until its heading points at the goal, then walks a straight line. No proportional control &mdash; every command is a fixed magnitude.</p>
+    </div>
+    <div class="frame-note">
+      +X RIGHT &nbsp;/&nbsp; +Y FORWARD<br>
+      YAW CCW-POSITIVE FROM +X
+    </div>
+  </header>
+
+  <div class="stage">
+
+    <section class="panel" id="plan-panel">
+      <div class="panel-head">
+        <span>Room Plan &mdash; Lighthouse Frame</span>
+        <span class="badge" id="phase" data-phase="ALIGN">ALIGN</span>
+      </div>
+      <div class="canvas-holder">
+        <canvas id="plan"></canvas>
+      </div>
+      <div class="hint">Click to move the goal &middot; drag the robot to reposition it</div>
+    </section>
+
+    <div class="rail">
+
+      <section class="panel">
+        <div class="panel-head"><span>Telemetry</span></div>
+        <dl class="readouts">
+          <div class="row"><dt>Position</dt><dd id="t-pos">0.00, 0.00 m</dd></div>
+          <div class="row"><dt>Distance</dt><dd id="t-dist">0.00 m</dd></div>
+          <div class="row"><dt>Yaw</dt><dd id="t-yaw">+0.0&deg;</dd></div>
+          <div class="row"><dt>Bearing</dt><dd id="t-bearing">+0.0&deg;</dd></div>
+          <div class="row emph"><dt>Yaw error</dt><dd id="t-err">+0.0&deg;</dd></div>
+          <div class="row emph"><dt>vx</dt><dd id="t-vx" class="v-signal">+0.00</dd></div>
+          <div class="row emph"><dt>wz</dt><dd id="t-wz" class="v-align">+0.00</dd></div>
+          <div class="row"><dt>Elapsed</dt><dd id="t-time">0.0 s</dd></div>
+        </dl>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><span>Controls</span></div>
+        <div class="controls">
+          <div class="buttons">
+            <button id="btn-run" aria-pressed="true">Pause</button>
+            <button id="btn-step">Step</button>
+            <button id="btn-reset">Reset</button>
+          </div>
+
+          <div class="field">
+            <div class="field-top"><span>Walk speed</span><output id="o-walk">0.50 m/s</output></div>
+            <input type="range" id="s-walk" min="0.1" max="1.2" step="0.05" value="0.5">
+          </div>
+          <div class="field">
+            <div class="field-top"><span>Turn speed</span><output id="o-turn">0.70 rad/s</output></div>
+            <input type="range" id="s-turn" min="0.1" max="1.5" step="0.05" value="0.7">
+          </div>
+          <div class="field">
+            <div class="field-top"><span>Align window</span><output id="o-align">10&deg;</output></div>
+            <input type="range" id="s-align" min="1" max="45" step="1" value="10">
+          </div>
+          <div class="field">
+            <div class="field-top"><span>Drift limit</span><output id="o-drift">25&deg;</output></div>
+            <input type="range" id="s-drift" min="5" max="90" step="1" value="25">
+          </div>
+          <div class="field">
+            <div class="field-top"><span>Arrival radius</span><output id="o-goaltol">0.20 m</output></div>
+            <input type="range" id="s-goaltol" min="0.05" max="1" step="0.05" value="0.2">
+          </div>
+          <div class="field">
+            <div class="field-top"><span>Start heading</span><output id="o-yaw">+0&deg;</output></div>
+            <input type="range" id="s-yaw" min="-180" max="180" step="5" value="0">
+          </div>
+          <div class="field">
+            <div class="field-top"><span>Publish latency</span><output id="o-lat">0 ms</output></div>
+            <input type="range" id="s-lat" min="0" max="600" step="25" value="0">
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+
+  <section class="panel">
+    <div class="panel-head">
+      <span>Command Trace &mdash; 20 s</span>
+      <span class="legend">
+        <span style="color:var(--signal)"><i style="background:var(--signal)"></i>vx m/s</span>
+        <span style="color:var(--align)"><i style="background:var(--align)"></i>wz rad/s</span>
+      </span>
+    </div>
+    <div class="canvas-holder"><canvas id="trace"></canvas></div>
+  </section>
+
+  <section class="panel cmd">
+    <code id="live-cmd"></code>
+  </section>
+
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  // ---------------------------------------------------------------------
+  // Controller constants — mirrors g1_desktop_controller.py
+  // ---------------------------------------------------------------------
+  const CONTROL_DT = 0.1;    // 10 Hz control loop timer
+  const PHYSICS_DT = 0.005;  // integrator substep
+  const TRAIL_MAX  = 4000;
+  const TRACE_WINDOW = 20;   // seconds shown in the recorder
+
+  const P = {
+    walk: 0.50, turn: 0.70,
+    alignTol: rad(10), driftTol: rad(25),
+    goalTol: 0.20, latency: 0,
+  };
+
+  const START = { x: -2.2, y: -0.6, yaw: 0 };
+  const world = { x0: -4, x1: 4, y0: -2, y1: 5 };
+
+  let sim, running = true;
+
+  function rad(d) { return d * Math.PI / 180; }
+  function deg(r) { return r * 180 / Math.PI; }
+  function wrap(a) { return ((a + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI; }
+  function sgn(n) { return n >= 0 ? "+" : ""; }
+
+  function reset() {
+    sim = {
+      x: START.x, y: START.y, yaw: rad(+document.getElementById("s-yaw").value),
+      goalX: 1.9, goalY: 2.6,
+      state: "ALIGN",
+      // what the ros2 publisher process is actually streaming right now
+      live: { vx: 0, vy: 0, wz: 0 },
+      pending: null,          // command in flight during publish latency
+      t: 0, ctrlAccum: 0,
+      err: 0, bearing: 0, dist: 0,
+      trail: [], trace: [],
+    };
+  }
+
+  // ---------------------------------------------------------------------
+  // _publish() — retires the running publisher, starts a new one. Only fires
+  // when the twist actually changed, exactly like the Python early-return.
+  // ---------------------------------------------------------------------
+  function publish(vx, vy, wz) {
+    const target = sim.pending ? sim.pending.twist : sim.live;
+    if (vx === target.vx && vy === target.vy && wz === target.wz) return;
+    if (P.latency > 0) sim.pending = { twist: { vx, vy, wz }, at: sim.t + P.latency / 1000 };
+    else sim.live = { vx, vy, wz };
+  }
+
+  // ---------------------------------------------------------------------
+  // control_loop() — the ALIGN / DRIVE state machine, ported line for line
+  // ---------------------------------------------------------------------
+  // Distance, bearing and yaw error. Split out of the control loop so the
+  // readouts are live between the 10 Hz ticks instead of stale or zero.
+  function updateGeometry() {
+    const dx = sim.goalX - sim.x;
+    const dy = sim.goalY - sim.y;
+    sim.dist = Math.hypot(dx, dy);
+    sim.bearing = Math.atan2(dy, dx);
+    sim.err = wrap(sim.bearing - sim.yaw);
+  }
+
+  function controlLoop() {
+    updateGeometry();
+
+    if (sim.state === "ARRIVED") {
+      // Goal reached earlier; the timer is cancelled. Moving the goal re-arms it.
+      if (sim.dist >= P.goalTol) sim.state = "ALIGN";
+      else { publish(0, 0, 0); return; }
+    }
+
+    if (sim.dist < P.goalTol) {
+      publish(0, 0, 0);
+      sim.state = "ARRIVED";
+      return;
+    }
+
+    if (sim.state === "ALIGN") {
+      if (Math.abs(sim.err) <= P.alignTol) {
+        // Aimed at the goal. Full stop this tick so the spin settles.
+        sim.state = "DRIVE";
+        publish(0, 0, 0);
+        return;
+      }
+      publish(0, 0, sim.err > 0 ? P.turn : -P.turn);
+      return;
+    }
+
+    // DRIVE
+    if (Math.abs(sim.err) > P.driftTol) {
+      sim.state = "ALIGN";
+      publish(0, 0, 0);
+      return;
+    }
+    publish(P.walk, 0, 0);
+  }
+
+  // ---------------------------------------------------------------------
+  // Plant: unicycle integrated from the twist the publisher is streaming
+  // ---------------------------------------------------------------------
+  function integrate(dt) {
+    if (sim.pending && sim.t >= sim.pending.at) { sim.live = sim.pending.twist; sim.pending = null; }
+    const { vx, vy, wz } = sim.live;
+    sim.yaw = wrap(sim.yaw + wz * dt);
+    sim.x += (vx * Math.cos(sim.yaw) - vy * Math.sin(sim.yaw)) * dt;
+    sim.y += (vx * Math.sin(sim.yaw) + vy * Math.cos(sim.yaw)) * dt;
+    sim.t += dt;
+
+    const last = sim.trail[sim.trail.length - 1];
+    if (!last || Math.hypot(sim.x - last.x, sim.y - last.y) > 0.012) {
+      sim.trail.push({ x: sim.x, y: sim.y });
+      if (sim.trail.length > TRAIL_MAX) sim.trail.shift();
+    }
+    sim.trace.push({ t: sim.t, vx, wz });
+    while (sim.trace.length && sim.trace[0].t < sim.t - TRACE_WINDOW) sim.trace.shift();
+  }
+
+  function advance(seconds) {
+    let left = seconds;
+    while (left > 1e-9) {
+      const dt = Math.min(PHYSICS_DT, left);
+      sim.ctrlAccum += dt;
+      if (sim.ctrlAccum >= CONTROL_DT) { sim.ctrlAccum -= CONTROL_DT; controlLoop(); }
+      integrate(dt);
+      left -= dt;
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Canvas plumbing
+  // ---------------------------------------------------------------------
+  const planCv = document.getElementById("plan");
+  const traceCv = document.getElementById("trace");
+  const planCtx = planCv.getContext("2d");
+  const traceCtx = traceCv.getContext("2d");
+  let view = { s: 60, ox: 0, oy: 0 };
+
+  function css(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+
+  function fitCanvas(cv) {
+    const dpr = window.devicePixelRatio || 1;
+    const r = cv.getBoundingClientRect();
+    cv.width = Math.round(r.width * dpr);
+    cv.height = Math.round(r.height * dpr);
+    cv.getContext("2d").setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { w: r.width, h: r.height };
+  }
+
+  // Fit the tracked room, then let the grid bleed out to whatever else the
+  // canvas has room for, so the plan fills its panel at any aspect ratio.
+  let vis = Object.assign({}, world);
+
+  function computeView(w, h) {
+    const pad = 26;
+    const s = Math.min((w - 2 * pad) / (world.x1 - world.x0), (h - 2 * pad) / (world.y1 - world.y0));
+    view = {
+      s,
+      ox: w / 2 - s * (world.x0 + world.x1) / 2,
+      oy: h / 2 + s * (world.y0 + world.y1) / 2,
+    };
+    vis = { x0: wx(0), x1: wx(w), y0: wy(h), y1: wy(0) };
+  }
+  const sx = (x) => view.ox + x * view.s;
+  const sy = (y) => view.oy - y * view.s;
+  const wx = (px) => (px - view.ox) / view.s;
+  const wy = (py) => (view.oy - py) / view.s;
+
+  // ---------------------------------------------------------------------
+  // Plan view
+  // ---------------------------------------------------------------------
+  function drawPlan() {
+    const { w, h } = fitCanvas(planCv);
+    computeView(w, h);
+    const g = planCtx;
+    g.clearRect(0, 0, w, h);
+
+    // metre grid across the whole canvas
+    const gridC = css("--grid"), majorC = css("--grid-major"), faintC = css("--faint");
+    g.lineWidth = 1;
+    g.font = "10px " + css("--font-mono");
+    for (let x = Math.ceil(vis.x0); x <= vis.x1; x++) {
+      g.strokeStyle = x === 0 ? majorC : gridC;
+      g.beginPath(); g.moveTo(sx(x) + 0.5, 0); g.lineTo(sx(x) + 0.5, h); g.stroke();
+    }
+    for (let y = Math.ceil(vis.y0); y <= vis.y1; y++) {
+      g.strokeStyle = y === 0 ? majorC : gridC;
+      g.beginPath(); g.moveTo(0, sy(y) + 0.5); g.lineTo(w, sy(y) + 0.5); g.stroke();
+    }
+
+    // axis ticks, dropped where the two runs would collide in the corner
+    g.fillStyle = faintC;
+    g.textBaseline = "top";
+    for (let x = Math.ceil(vis.x0); x <= vis.x1; x++) {
+      if (sx(x) < 22) continue;
+      g.fillText(x + "", sx(x) + 3, h - 14);
+    }
+    g.textBaseline = "alphabetic";
+    for (let y = Math.ceil(vis.y0); y <= vis.y1; y++) {
+      if (sy(y) > h - 16) continue;
+      g.fillText(y + "", 4, sy(y) - 3);
+    }
+
+    // tracked room boundary
+    g.strokeStyle = css("--rule");
+    g.lineWidth = 1.5;
+    g.strokeRect(sx(world.x0), sy(world.y1), (world.x1 - world.x0) * view.s, (world.y1 - world.y0) * view.s);
+
+    // bearing ray: robot -> goal, the line the controller is trying to face
+    g.save();
+    g.setLineDash([5, 5]);
+    g.strokeStyle = css("--goal");
+    g.globalAlpha = 0.5;
+    g.lineWidth = 1;
+    g.beginPath(); g.moveTo(sx(sim.x), sy(sim.y)); g.lineTo(sx(sim.goalX), sy(sim.goalY)); g.stroke();
+    g.restore();
+
+    // travelled path
+    if (sim.trail.length > 1) {
+      g.strokeStyle = css("--signal");
+      g.globalAlpha = 0.32;
+      g.lineWidth = 2;
+      g.lineJoin = "round";
+      g.beginPath();
+      g.moveTo(sx(sim.trail[0].x), sy(sim.trail[0].y));
+      for (const p of sim.trail) g.lineTo(sx(p.x), sy(p.y));
+      g.stroke();
+      g.globalAlpha = 1;
+    }
+
+    drawGoal();
+    drawErrorArc();
+    drawRobot();
+  }
+
+  function drawGoal() {
+    const g = planCtx, gx = sx(sim.goalX), gy = sy(sim.goalY);
+    g.strokeStyle = css("--goal");
+
+    // arrival radius
+    g.save();
+    g.globalAlpha = 0.45;
+    g.setLineDash([3, 4]);
+    g.lineWidth = 1;
+    g.beginPath(); g.arc(gx, gy, P.goalTol * view.s, 0, Math.PI * 2); g.stroke();
+    g.restore();
+
+    // survey cross
+    g.lineWidth = 1.5;
+    g.beginPath();
+    g.moveTo(gx - 9, gy); g.lineTo(gx + 9, gy);
+    g.moveTo(gx, gy - 9); g.lineTo(gx, gy + 9);
+    g.stroke();
+    g.beginPath(); g.arc(gx, gy, 4, 0, Math.PI * 2); g.stroke();
+
+    g.fillStyle = css("--goal");
+    g.font = "10px " + css("--font-mono");
+    g.fillText(`GOAL ${sim.goalX.toFixed(2)}, ${sim.goalY.toFixed(2)}`, gx + 12, gy - 10);
+  }
+
+  // Wedge between current heading and the bearing to goal — the yaw error the
+  // ALIGN phase is closing.
+  function drawErrorArc() {
+    if (sim.state === "ARRIVED" || Math.abs(sim.err) < rad(1.5)) return;
+    const g = planCtx, r = 0.62 * view.s;
+    g.save();
+    g.globalAlpha = 0.16;
+    g.fillStyle = css(sim.state === "ALIGN" ? "--align" : "--drive");
+    g.beginPath();
+    g.moveTo(sx(sim.x), sy(sim.y));
+    // canvas arc runs clockwise in screen space, so negate the maths angles
+    g.arc(sx(sim.x), sy(sim.y), r, -sim.yaw, -sim.bearing, sim.err > 0);
+    g.closePath();
+    g.fill();
+    g.restore();
+  }
+
+  function drawRobot() {
+    const g = planCtx, px = sx(sim.x), py = sy(sim.y);
+    const len = 0.72 * view.s;
+    const tipX = px + Math.cos(sim.yaw) * len;
+    const tipY = py - Math.sin(sim.yaw) * len;
+
+    // heading arrow
+    g.strokeStyle = css("--signal");
+    g.fillStyle = css("--signal");
+    g.lineWidth = 2.5;
+    g.lineCap = "round";
+    g.beginPath(); g.moveTo(px, py); g.lineTo(tipX, tipY); g.stroke();
+
+    const head = 9, spread = 0.42;
+    g.beginPath();
+    g.moveTo(tipX, tipY);
+    g.lineTo(tipX - head * Math.cos(sim.yaw - spread), tipY + head * Math.sin(sim.yaw - spread));
+    g.lineTo(tipX - head * Math.cos(sim.yaw + spread), tipY + head * Math.sin(sim.yaw + spread));
+    g.closePath();
+    g.fill();
+
+    // the dot
+    g.beginPath(); g.arc(px, py, 8, 0, Math.PI * 2);
+    g.fillStyle = css("--signal");
+    g.fill();
+    g.strokeStyle = css("--sunken");
+    g.lineWidth = 2;
+    g.stroke();
+  }
+
+  // ---------------------------------------------------------------------
+  // Command trace
+  // ---------------------------------------------------------------------
+  function drawTrace() {
+    const { w, h } = fitCanvas(traceCv);
+    const g = traceCtx;
+    g.clearRect(0, 0, w, h);
+    const pad = 10, mid = h / 2;
+    const span = Math.max(P.walk, P.turn, 0.5) * 1.25;
+    const ty = (v) => mid - (v / span) * (h / 2 - pad);
+    const tx = (t) => pad + ((t - (sim.t - TRACE_WINDOW)) / TRACE_WINDOW) * (w - 2 * pad);
+
+    g.strokeStyle = css("--grid");
+    g.lineWidth = 1;
+    g.beginPath(); g.moveTo(pad, ty(0) + 0.5); g.lineTo(w - pad, ty(0) + 0.5); g.stroke();
+
+    g.fillStyle = css("--faint");
+    g.font = "9.5px " + css("--font-mono");
+    g.fillText(span.toFixed(1), 2, ty(span) + 8);
+    g.fillText("0", 2, ty(0) - 3);
+    g.fillText((-span).toFixed(1), 2, ty(-span) - 2);
+
+    if (sim.trace.length < 2) return;
+    for (const [key, color] of [["vx", "--signal"], ["wz", "--align"]]) {
+      g.strokeStyle = css(color);
+      g.lineWidth = 1.75;
+      g.lineJoin = "round";
+      g.beginPath();
+      let started = false;
+      for (const p of sim.trace) {
+        const X = tx(p.t), Y = ty(p[key]);
+        if (!started) { g.moveTo(X, Y); started = true; } else { g.lineTo(X, Y); }
+      }
+      g.stroke();
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Readouts
+  // ---------------------------------------------------------------------
+  const el = (id) => document.getElementById(id);
+
+  function drawReadouts() {
+    updateGeometry();
+    el("phase").textContent = sim.state;
+    el("phase").dataset.phase = sim.state;
+    el("t-pos").textContent = `${sgn(sim.x)}${sim.x.toFixed(2)}, ${sgn(sim.y)}${sim.y.toFixed(2)} m`;
+    el("t-dist").textContent = `${sim.dist.toFixed(2)} m`;
+    el("t-yaw").textContent = `${sgn(deg(sim.yaw))}${deg(sim.yaw).toFixed(1)}°`;
+    el("t-bearing").textContent = `${sgn(deg(sim.bearing))}${deg(sim.bearing).toFixed(1)}°`;
+    el("t-err").textContent = `${sgn(deg(sim.err))}${deg(sim.err).toFixed(1)}°`;
+    el("t-vx").textContent = `${sgn(sim.live.vx)}${sim.live.vx.toFixed(2)}`;
+    el("t-wz").textContent = `${sgn(sim.live.wz)}${sim.live.wz.toFixed(2)}`;
+    el("t-time").textContent = `${sim.t.toFixed(1)} s`;
+
+    const v = sim.live;
+    el("live-cmd").innerHTML =
+      `ros2 topic pub -r 10 /cmd_vel geometry_msgs/msg/TwistStamped "{header: {stamp: {sec: 0, nanosec: 0}, ` +
+      `frame_id: 'base_link'}, twist: {linear: {x: <b>${v.vx.toFixed(2)}</b>, y: <b>${v.vy.toFixed(2)}</b>, z: 0.0}, ` +
+      `angular: {x: 0.0, y: 0.0, z: <b>${v.wz.toFixed(2)}</b>}}}"`;
+  }
+
+  // ---------------------------------------------------------------------
+  // Loop
+  // ---------------------------------------------------------------------
+  let lastFrame = performance.now();
+  function frame(now) {
+    const dt = Math.min((now - lastFrame) / 1000, 0.1);
+    lastFrame = now;
+    if (running) advance(dt);
+    drawPlan();
+    drawTrace();
+    drawReadouts();
+    requestAnimationFrame(frame);
+  }
+
+  // ---------------------------------------------------------------------
+  // Interaction
+  // ---------------------------------------------------------------------
+  let dragging = false;
+  planCv.addEventListener("pointerdown", (e) => {
+    const r = planCv.getBoundingClientRect();
+    const mx = wx(e.clientX - r.left), my = wy(e.clientY - r.top);
+    if (Math.hypot(mx - sim.x, my - sim.y) < 0.35) {
+      dragging = true;
+      planCv.classList.add("grabbing");
+      planCv.setPointerCapture(e.pointerId);
+    } else {
+      sim.goalX = mx; sim.goalY = my;
+      if (sim.state === "ARRIVED") sim.state = "ALIGN";
+    }
+  });
+  planCv.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const r = planCv.getBoundingClientRect();
+    sim.x = wx(e.clientX - r.left);
+    sim.y = wy(e.clientY - r.top);
+    sim.trail.length = 0;
+    if (sim.state === "ARRIVED") sim.state = "ALIGN";
+  });
+  const endDrag = () => { dragging = false; planCv.classList.remove("grabbing"); };
+  planCv.addEventListener("pointerup", endDrag);
+  planCv.addEventListener("pointercancel", endDrag);
+
+  el("btn-run").addEventListener("click", (e) => {
+    running = !running;
+    e.currentTarget.textContent = running ? "Pause" : "Run";
+    e.currentTarget.setAttribute("aria-pressed", String(running));
+  });
+  el("btn-step").addEventListener("click", () => advance(CONTROL_DT));
+  el("btn-reset").addEventListener("click", () => {
+    const g = { x: sim.goalX, y: sim.goalY };
+    reset();
+    sim.goalX = g.x; sim.goalY = g.y;
+  });
+
+  reset();  // must precede the slider sync below, which writes into sim
+
+  const sliders = [
+    ["s-walk",   "o-walk",   (v) => { P.walk = +v; return (+v).toFixed(2) + " m/s"; }],
+    ["s-turn",   "o-turn",   (v) => { P.turn = +v; return (+v).toFixed(2) + " rad/s"; }],
+    ["s-align",  "o-align",  (v) => { P.alignTol = rad(+v); return v + "°"; }],
+    ["s-drift",  "o-drift",  (v) => { P.driftTol = rad(+v); return v + "°"; }],
+    ["s-goaltol","o-goaltol",(v) => { P.goalTol = +v; return (+v).toFixed(2) + " m"; }],
+    ["s-yaw",    "o-yaw",    (v) => { sim.yaw = rad(+v); sim.trail.length = 0;
+                                      if (sim.state === "ARRIVED") sim.state = "ALIGN";
+                                      return sgn(+v) + v + "°"; }],
+    ["s-lat",    "o-lat",    (v) => { P.latency = +v; return v + " ms"; }],
+  ];
+  for (const [sid, oid, apply] of sliders) {
+    const input = el(sid), out = el(oid);
+    const sync = () => { out.textContent = apply(input.value); };
+    input.addEventListener("input", sync);
+    sync();
+  }
+
+  window.addEventListener("resize", () => { drawPlan(); drawTrace(); });
+
+  requestAnimationFrame(frame);
+})();
+</script>

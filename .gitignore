@@ -222,3 +222,8 @@ __marimo__/
 
 # ours
 cache/
+
+# Vendored pip wheels for offline install on the G1 onboard computer (149MB).
+# Re-fetch with: pip download -d cflib_offline[_arm] cflib ...
+cflib_offline/
+cflib_offline_arm/
