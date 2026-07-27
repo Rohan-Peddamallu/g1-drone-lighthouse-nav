@@ -38,7 +38,7 @@ script, and set CRAZYFLIE_URI below to match your drone's radio address
 """
 
 # Set this to your Crazyflie's actual radio URI.
-CRAZYFLIE_URI = 'radio://0/80/2M/E7E7E7E713'
+CRAZYFLIE_URI = 'radio://0/80/2M/E7E7E7E710'
 
 class CrazyflieLighthousePose:
     """
