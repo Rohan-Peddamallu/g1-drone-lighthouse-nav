@@ -1,0 +1,7 @@
+# Generated artifacts — regenerate via collect.py / train.py / viz.py / eval.py
+# (dataset.npz is ~182 MB; *.pt are trained V snapshots; *.csv are training logs)
+*.npz
+*.pt
+*.csv
+*.png
+__pycache__/

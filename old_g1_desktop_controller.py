@@ -1,239 +1,166 @@
-import sys
-import os
+#!/usr/bin/env python4
+"""Turn-then-walk autopilot for the G1: face the goal, then walk straight to it.
+
+Usage:  python3 g1_turn_walk_autopilot.py <goal_x> <goal_y>
+
+Pairs with the g1_velocity C++ gateway node:
+  - g1_velocity clamps velocities and runs a 500 ms watchdog. Whenever this
+    script stops publishing (arrival, pose failure, Ctrl-C, crash), the
+    gateway issues StopMove. Silence == stop, so there is no shutdown burst
+    and no "stream zeros forever" logic here.
+
+Frames:
+  - Pose (x, y, yaw) is in the ROOM frame from the head-mounted Crazyflie
+    (yaw: 0 = +X/right, pi/2 = +Y/forward, CCW-positive).
+  - The robot's forward axis may not match the drone's yaw zero. Calibrate
+    MOUNT_YAW_OFFSET_RAD once: command pure forward (vx 0.1) for ~2 s, then
+    offset = atan2(dy, dx) of the traveled path minus the reported yaw.
+"""
+
 import math
+import sys
 import time
-
-"""
-TWO-PHASE ORIENTATION AUTOPILOT (COUNTER-CLOCKWISE CALIBRATION):
-----------------------------------------------------------------
-Room Grid: X increases RIGHT | Y increases FORWARD
-Drone Yaw: 0° = Right | 90° = Forward | 180°/-180° = Left | -90° = Backwards (Standard Counter-Clockwise)
-
-Robot Local Hardware Reality:
-  - Positive vx walks FORWARD | Negative vx walks BACKWARD
-  - Positive wz spins LEFT    | Negative wz spins RIGHT
-"""
-
-# Force local imports inside this directory
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import TwistStamped
+
 from pose_source import PoseSource
 
-# On shutdown, hold zero velocity on the wire for this long (0.5 s at 20 Hz)
-# so the stop survives DDS teardown.
-STOP_BURST_COUNT = 10
-STOP_BURST_PERIOD_S = 0.05
+MOUNT_YAW_OFFSET_RAD = 0.0
 
-class G1OrientedAutopilot(Node):
-    def __init__(self, target_x, target_y):
-        super().__init__('g1_oriented_autopilot')
-        print("\n=== Initializing G1 Oriented Face-Forward Autopilot ===")
+KP_LINEAR = 0.3        # m/s per meter of remaining distance
+KP_ANGULAR = 0.6       # rad/s per rad of heading error
+MAX_SPEED = 0.6        # must exceed MIN_SPEED; g1_velocity clamps at 0.7
+MAX_YAW_SPEED = 0.7    # below g1_velocity's max_vyaw clamp (0.8)
+# Hardware-observed deadband: below ~0.5 the G1's gait generator doesn't
+# trigger stepping -- the robot just leans. Commands are floored here, which
+# makes the approach effectively bang-bang (0.5 or stop). If your
+# g1_loco_client exposes a continuous-gait / balance-mode call, enable it in
+# g1_velocity and these floors can drop to ~0.05.
+MIN_SPEED = 0.5
+MIN_YAW_SPEED = 0.5
 
-        # 1. Connect to your local Crazyradio USB dongle
+ALIGN_TOL_RAD = math.radians(10.0)   # enter MARCH inside this
+DRIFT_TOL_RAD = math.radians(25.0)   # fall back to ALIGN outside this
+GOAL_TOL_M = 0.20
+ARRIVE_TICKS = 5
+RATE_HZ = 10.0
+
+
+def clamp_with_floor(value, floor, ceiling):
+    v = max(-ceiling, min(ceiling, value))
+    if 0.0 < v < floor:
+        return floor
+    if -floor < v < 0.0:
+        return -floor
+    return v
+
+
+class G1TurnWalkAutopilot(Node):
+    def __init__(self, goal_x, goal_y):
+        super().__init__('g1_turn_walk_autopilot')
+        self.goal_x = goal_x
+        self.goal_y = goal_y
+
         self.pose_source = PoseSource()
         self.pose_source.connect()
-        print("[DEBUG] Crazyradio Dongle link verified and active!")
-
-        # 2. Setup baseline calibration (Kept flat to avoid double-offset arithmetic bugs)
         time.sleep(0.5)
-        self.pose_source.calibrate(known_room_frame_heading_rad=0.0, current_imu_yaw_rad=0.0)
+        self.pose_source.calibrate(known_room_frame_heading_rad=0.0,
+                                   current_imu_yaw_rad=0.0)
 
-        # 3. Capture target coordinates from terminal arguments
-        self.goal_x = float(target_x)
-        self.goal_y = float(target_y)
-
-        # 4. Controller Speed Parameters
-        self.kp_linear = 0.3   # Lowered parameter to prevent sudden head vibrations and shield drone EKF
-        self.kp_angular = 0.6  # Turning speed multiplier
-        self.max_speed = 0.80  # Linear velocity boundary ceiling
-        self.max_yaw_speed = 0.70 # Safe turning speed cap (rad/s)
-        self.min_command_threshold = 0.5  # below this, the robot doesn't move at all (vx/vy/wz)
-
-        # Hysteresis so ALIGN/MARCH don't chatter into each other right at one shared
-        # threshold: align_tolerance_rad to *enter* MARCH, a wider drift_tolerance_rad
-        # before falling back to ALIGN once already marching.
-        self.align_tolerance_rad = math.radians(10.0)
-        self.drift_tolerance_rad = math.radians(25.0)
         self.state = 'ALIGN'
+        self.arrived_ticks = 0
 
-        # Arrival radius: widened from 0.05m -- at the min_command_threshold floor
-        # (0.5 m/s) and 10Hz control loop, the robot covers ~0.05m per tick, so a
-        # 0.05m tolerance was barely wider than a single step and inside the pose
-        # noise floor measured by check_lighthouse_health.py.
-        self.goal_tolerance_m = 0.20
-        # A single glitchy pose sample (bad Lighthouse fix) can read as "arrived"
-        # for one tick even when nowhere near the goal -- require the condition to
-        # hold for several consecutive ticks before trusting it.
-        self.arrival_confirm_ticks = 5
-        self._consecutive_arrived_ticks = 0
-
-        # The twist currently being streamed to the robot. The control loop only ever
-        # changes this value; a separate timer keeps putting it on the wire, so there is
-        # never more than one process/publisher able to drive /cmd_vel.
-        self.command = (0.0, 0.0, 0.0)
-
-        # 5. One long-lived publisher, and a 10 Hz timer that never stops feeding it.
-        # The G1 holds the last velocity it received when /cmd_vel goes quiet, so any
-        # silent gap means the robot keeps walking. Publishing unconditionally -- even
-        # after arrival -- is what guarantees the stop actually lands.
         self.cmd_pub = self.create_publisher(TwistStamped, '/cmd_vel', 10)
-        self.publish_timer = self.create_timer(0.1, self.publish_command)
+        self.timer = self.create_timer(1.0 / RATE_HZ, self.control_loop)
+        self.get_logger().info(
+            f'Targeting ({self.goal_x:.2f}, {self.goal_y:.2f})')
 
-        # 6. Create the active 10Hz control loop timer
-        self.timer = self.create_timer(0.1, self.control_loop)
-        print(f"=== Autopilot active. Targeting coordinates -> X: {self.goal_x}m, Y: {self.goal_y}m ===\n")
-
-    def _twist_msg(self, vx, vy, wz):
+    def publish(self, vx, wz):
         msg = TwistStamped()
-        # A real timestamp, not a hardcoded zero -- a receiver that age-checks the
-        # header would reject every message otherwise.
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = 'base_link'
         msg.twist.linear.x = vx
-        msg.twist.linear.y = vy
-        msg.twist.linear.z = 0.0
-        msg.twist.angular.x = 0.0
-        msg.twist.angular.y = 0.0
         msg.twist.angular.z = wz
-        return msg
-
-    def publish_command(self):
-        """Put the current twist on /cmd_vel. Runs at 10 Hz for the life of the node,
-        including after the goal is reached, so the stream is never interrupted."""
-        self.cmd_pub.publish(self._twist_msg(*self.command))
-
-    def _publish(self, vx, vy, wz):
-        """Set the twist the publisher timer will stream from now on."""
-        self.command = (vx, vy, wz)
+        self.cmd_pub.publish(msg)
 
     def control_loop(self):
         try:
-            # Pulls raw (x, y, yaw) coordinates natively out of your pose_source pipeline
             x, y, yaw = self.pose_source.get_pose()
+        except Exception as e:  # noqa: BLE001
+            # Publish nothing: the g1_velocity watchdog stops the robot.
+            self.get_logger().error(f'Pose read failed: {e}')
+            return
 
-            # Calculate absolute position error vectors inside your specific room grid space
-            error_room_x = self.goal_x - x  # positive = target further RIGHT
-            error_room_y = self.goal_y - y  # positive = target further FORWARD
-            distance_to_goal = math.sqrt(error_room_x**2 + error_room_y**2)
+        ex = self.goal_x - x
+        ey = self.goal_y - y
+        dist = math.hypot(ex, ey)
 
-            if distance_to_goal < self.goal_tolerance_m:
-                # Stop immediately on first crossing into the arrival radius -- don't
-                # keep marching at full speed while waiting to confirm, or a real
-                # arrival would overshoot well past the tolerance zone during the wait.
-                self._consecutive_arrived_ticks += 1
-                self._publish(0.0, 0.0, 0.0)
-                if self._consecutive_arrived_ticks < self.arrival_confirm_ticks:
-                    print(f"[STATUS] Within arrival radius ({distance_to_goal:.2f}m) -- "
-                          f"confirming ({self._consecutive_arrived_ticks}/{self.arrival_confirm_ticks})")
-                    return
-                print(f"[STATUS] Target Reached! Standing still at ({x:.3f}, {y:.3f})")
+        # Arrival: go quiet while confirming. The watchdog halts the robot
+        # within 500 ms; if this was a glitchy pose sample, control resumes
+        # from a standing stop, which is always safe.
+        if dist < GOAL_TOL_M:
+            self.arrived_ticks += 1
+            if self.arrived_ticks >= ARRIVE_TICKS:
+                self.get_logger().info(
+                    f'Arrived at ({x:.2f}, {y:.2f}), dist {dist:.2f} m.')
                 self.timer.cancel()
+                raise SystemExit
+            self.get_logger().info(
+                f'In arrival radius ({dist:.2f} m), confirming '
+                f'{self.arrived_ticks}/{ARRIVE_TICKS}')
+            return
+        self.arrived_ticks = 0
+
+        heading = yaw + MOUNT_YAW_OFFSET_RAD
+        target_angle = math.atan2(ey, ex)
+        yaw_error = (target_angle - heading + math.pi) % (2 * math.pi) - math.pi
+
+        if self.state == 'ALIGN':
+            if abs(yaw_error) <= ALIGN_TOL_RAD:
+                self.get_logger().info(
+                    f'Heading locked ({math.degrees(yaw_error):+.1f} deg), '
+                    f'marching.')
+                self.state = 'MARCH'
+                self.publish(0.0, 0.0)
                 return
-            else:
-                # A single glitchy sample that read "arrived" but wasn't -- the reset
-                # below means normal ALIGN/MARCH control resumes from a standing stop,
-                # which is always safe.
-                self._consecutive_arrived_ticks = 0
+            wz = clamp_with_floor(KP_ANGULAR * yaw_error,
+                                  MIN_YAW_SPEED, MAX_YAW_SPEED)
+            self.get_logger().info(
+                f'ALIGN err {math.degrees(yaw_error):+.1f} deg -> wz {wz:+.2f}',
+                throttle_duration_sec=1.0)
+            self.publish(0.0, wz)
+        else:  # MARCH
+            if abs(yaw_error) > DRIFT_TOL_RAD:
+                self.get_logger().info(
+                    f'Drifted {math.degrees(yaw_error):+.1f} deg, re-aligning.')
+                self.state = 'ALIGN'
+                self.publish(0.0, 0.0)
+                return
+            vx = clamp_with_floor(KP_LINEAR * dist, MIN_SPEED, MAX_SPEED)
+            self.get_logger().info(
+                f'MARCH dist {dist:.2f} m -> vx {vx:+.2f}',
+                throttle_duration_sec=1.0)
+            self.publish(vx, 0.0)
 
-            # =====================================================================
-            # pose_source.get_pose() already returns yaw in standard atan2 convention
-            # (0=+X/right, 90=+Y/forward, CCW-positive) -- no further offset needed.
-            adjusted_yaw = yaw
 
-            # Determine absolute room path angle heading via atan2(Y, X)
-            target_angle_room = math.atan2(error_room_y, error_room_x)
-
-            # Calculate heading error and wrap between -pi and +pi
-            yaw_error = target_angle_room - adjusted_yaw
-            yaw_error = (yaw_error + math.pi) % (2 * math.pi) - math.pi
-            # =====================================================================
-
-            # PHASE 1 (ALIGN): spin in place until pointed at the goal within align_tolerance_rad.
-            if self.state == 'ALIGN':
-                if abs(yaw_error) <= self.align_tolerance_rad:
-                    # Aimed at the goal. Stop this tick so the spin settles, then
-                    # start marching on the next one.
-                    print(f"[ALIGN] Heading locked (error {math.degrees(yaw_error):+.1f}°). "
-                          f"Switching to MARCH.")
-                    self.state = 'MARCH'
-                    self._publish(0.0, 0.0, 0.0)
-                    return
-
-                raw_wz = yaw_error * self.kp_angular
-                wz = max(min(raw_wz, self.max_yaw_speed), -self.max_yaw_speed)
-
-                # Hard torque friction floor: below this the robot won't actually spin
-                if -self.min_command_threshold < wz < 0.0: wz = -self.min_command_threshold
-                if 0.0 < wz < self.min_command_threshold: wz = self.min_command_threshold
-
-                wz = round(wz, 2)
-                print(f"[ALIGNING HEAD] Angle Error: {math.degrees(yaw_error):+.1f}° | Turning -> wz: {wz:+.2f}")
-                self._publish(0.0, 0.0, wz)
-
-            # PHASE 2 (MARCH): walk straight until drifted off by more than drift_tolerance_rad.
-            else:
-                if abs(yaw_error) > self.drift_tolerance_rad:
-                    print(f"[MARCH] Off course by {math.degrees(yaw_error):+.1f}° -- "
-                          f"stopping to re-align.")
-                    self.state = 'ALIGN'
-                    self._publish(0.0, 0.0, 0.0)
-                    return
-
-                # Target is directly forward, so distance error maps straight to linear vx
-                # Positive vx drives physical forward strides on this machine
-                raw_vx = distance_to_goal * self.kp_linear
-                vx = max(min(raw_vx, self.max_speed), -self.max_speed)
-
-                # Hard torque friction floor: below this the robot won't pick up its boots
-                if -self.min_command_threshold < vx < 0.0: vx = -self.min_command_threshold
-                if 0.0 < vx < self.min_command_threshold: vx = self.min_command_threshold
-
-                vx = round(vx, 2)
-                print(f"[MARCHING STRAIGHT] Left: {distance_to_goal:.2f}m | Marching -> vx: {vx:+.2f}")
-                self._publish(vx, 0.0, 0.0)
-
-        except Exception as e:
-            print(f"[LOOP ERROR] Autopilot loop failure: {str(e)}")
-            # The publisher keeps streaming whatever was last commanded, so an
-            # exception (dropped radio link, cflib error) would otherwise leave the
-            # robot walking indefinitely while this handler just prints at 10 Hz.
-            self._publish(0.0, 0.0, 0.0)
-
-    def destroy_node(self):
-        """Command a stop and keep publishing it long enough to be delivered before
-        the process exits. A single parting message can be lost to DDS teardown."""
-        self._publish(0.0, 0.0, 0.0)
-        print("[SHUTDOWN] Streaming zero velocity...")
-        for _ in range(STOP_BURST_COUNT):
-            self.publish_command()
-            time.sleep(STOP_BURST_PERIOD_S)
-
-        self.pose_source.close()
-        super().destroy_node()
-
-def main(args=None):
+def main():
     if len(sys.argv) < 3:
-        print("\n❌ Error: Missing target coordinates!")
-        print("Usage: python3 g1_desktop_controller.py <target_x> <target_y>\n")
+        print('Usage: python3 g1_turn_walk_autopilot.py <goal_x> <goal_y>')
         return
-
-    # Extract target values safely from command line index parameters
-    tx = sys.argv[1]
-    ty = sys.argv[2]
-
-    rclpy.init(args=args)
-    node = G1OrientedAutopilot(target_x=tx, target_y=ty)
+    rclpy.init()
+    node = G1TurnWalkAutopilot(float(sys.argv[1]), float(sys.argv[2]))
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
-        print("\n[EMERGENCY STOP] Stopping node via user signal.")
+    except (KeyboardInterrupt, SystemExit):
+        pass
     finally:
+        node.pose_source.close()
+        node.destroy_node()
         if rclpy.ok():
-            node.destroy_node()
             rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()
