@@ -9,14 +9,15 @@ stale-pose watchdog. Patrol mode with a goal_fn just re-samples the goal on
 arrival (or after PATROL_STALL_TIMEOUT_S as a backstop if a sampled point
 still turns out to be unreachable).
 
-The sampler reject-samples against the obstacle's LIVE tracked position (not
-an assumed fixed spot): it keeps drawing points until one sits outside the
-same SAFE_DIST_M + GOAL_TOL_M keep-out radius the controller itself uses to
-decide a goal is unreachable, plus a small buffer. This is why simulating it
-offline (simulate_random_walk_demo.py) showed ~half of naive random points
-stalling for a fixed central obstacle -- with reject-sampling that shouldn't
-happen anymore, though the obstacle can still drift into a chosen goal after
-the fact, which is what PATROL_STALL_TIMEOUT_S remains for.
+goal_fn is called as goal_fn(node), including for the very first goal (which
+G1TurnWalkAutopilot resolves internally, after obstacle_pose is connected) --
+so the sampler always has a live obstacle fix to reject-sample against, never
+just the caller's best guess before the node exists.
+
+The sampler reject-samples against the obstacle's LIVE tracked position: it
+keeps drawing points until one sits outside the same SAFE_DIST_M + GOAL_TOL_M
+keep-out radius the controller itself uses to decide a goal is unreachable,
+plus a small buffer. Simulated offline in simulate_random_walk_demo.py.
 
 Bounds are in CRAZYFLIE room-frame x/y coordinates (the same frame the
 controller and pose_source already work in) -- NOT robot-relative.
@@ -44,28 +45,17 @@ KEEPOUT_RADIUS_M = SAFE_DIST_M + GOAL_TOL_M + KEEPOUT_BUFFER_M
 MAX_SAMPLE_ATTEMPTS = 200
 
 
-class RandomGoalSampler:
-    """Callable goal_fn for patrol mode. `node` is set after construction
-    (the sampler is needed to produce the very first goal, before the node
-    -- and its obstacle_pose link -- exists yet)."""
-
-    def __init__(self, rng):
-        self.rng = rng
-        self.node = None
-
-    def _obstacle_xy(self):
-        if self.node is None:
-            return None
+def make_goal_fn(rng):
+    def goal_fn(node):
+        obstacle = None
         try:
-            return self.node.obstacle_pose.get_xy()
+            obstacle = node.obstacle_pose.get_xy()
         except RuntimeError:
-            return None  # no obstacle sample yet -- accept any point
+            pass  # no obstacle sample yet -- accept any point this call
 
-    def __call__(self):
-        obstacle = self._obstacle_xy()
         for _ in range(MAX_SAMPLE_ATTEMPTS):
-            gx = self.rng.uniform(X_MIN, X_MAX)
-            gy = self.rng.uniform(Y_MIN, Y_MAX)
+            gx = rng.uniform(X_MIN, X_MAX)
+            gy = rng.uniform(Y_MIN, Y_MAX)
             if obstacle is None:
                 return gx, gy
             ox, oy = obstacle
@@ -74,6 +64,7 @@ class RandomGoalSampler:
         # Obstacle keep-out covers (most of) the room -- fall back to
         # whatever was last drawn; PATROL_STALL_TIMEOUT_S is the backstop.
         return gx, gy
+    return goal_fn
 
 
 def main():
@@ -85,17 +76,17 @@ def main():
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
-    sampler = RandomGoalSampler(rng)
-    first_x, first_y = sampler()
+    goal_fn = make_goal_fn(rng)
 
     print(f'Random walk over x in [{X_MIN}, {X_MAX}], y in [{Y_MIN}, {Y_MAX}] '
           f'(Crazyflie room frame), keeping {KEEPOUT_RADIUS_M:.2f} m clear of '
           f'the obstacle. Ctrl-C to stop.')
 
     rclpy.init()
+    # goal_x/goal_y here are placeholders -- overwritten inside __init__ once
+    # obstacle_pose is connected and goal_fn(node) can be called for real.
     node = G1TurnWalkAutopilot(
-        first_x, first_y, goal_fn=sampler, patrol=True, log_csv=args.log_csv)
-    sampler.node = node
+        0.0, 0.0, goal_fn=goal_fn, patrol=True, log_csv=args.log_csv)
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, SystemExit):

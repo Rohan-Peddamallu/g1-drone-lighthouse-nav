@@ -50,6 +50,18 @@ RATE_HZ = 10.0
 CONTROL_DT = 1.0 / RATE_HZ
 ARENA_MARGIN_M = 0.05
 
+# Gate the RL policy behind a simple turn-in-place, like the analytic
+# controller's ALIGN state, instead of calling it at any heading error. The
+# frozen policy does wide curved loops (not turn-then-go) when the goal is
+# behind/to the side of the current heading -- observed in sim to swing
+# ~1 m off-path before straightening out, which is enough to blow through a
+# small demo box's safety margin. Bounding the heading error the policy ever
+# sees keeps it in the gentler, mostly-straight regime. 35 deg is loose
+# enough to preserve the trained curved-approach behavior for a moderate
+# heading error, tight enough to kill the wide loops.
+PNCBF_ALIGN_TOL_RAD = math.radians(35.0)
+PNCBF_ALIGN_KP = 0.6
+
 # Physical contact distance for the G1 vs the obstacle cylinder. The network
 # enforces OBS_RADIUS = 0.5 m center-to-center, which is more conservative.
 ROBOT_RADIUS_M = 0.25
@@ -110,6 +122,15 @@ class PNCBFSim:
             self.held = True
             return 0.0, 0.0, float("nan")
         self.held = False
+
+        bearing = math.atan2(gy - ay, gx - ax)
+        heading_err = wrap(bearing - self.yaw)
+        if abs(heading_err) > PNCBF_ALIGN_TOL_RAD:
+            # Turn in place; don't hand the policy a heading error it tends
+            # to resolve with a wide loop instead of a turn.
+            wz = clamp_with_floor(PNCBF_ALIGN_KP * heading_err,
+                                  MIN_YAW_SPEED, MAX_YAW_SPEED)
+            return 0.0, wz, float("nan")
 
         x_arena = np.array([ax, ay, self.yaw], dtype=np.float64)
         # V is goal-conditioned: tell the barrier where we are actually going.

@@ -27,7 +27,8 @@ Obstacle avoidance:
     rotates to run tangent to the boundary instead of colliding with a hard
     stop. Inside the boundary (h < 0) the same expression commands outward
     motion, so recovery needs no separate state.
-  - There is deliberately no least-restrictive "BLOCKED" mode: the filter is
+  
+    There is deliberately no least-restrictive "BLOCKED" mode: the filter is
     always on and always smooth. The only hard stop left is a sensor-
     integrity hold when the obstacle pose goes stale.
 """
@@ -51,7 +52,7 @@ MOUNT_YAW_OFFSET_RAD = 0.0
 # between the two drones' reported positions, so the robot's own footprint
 # has to be counted too -- the pose we compare against is the Crazyflie on
 # the G1's head, i.e. the robot's center axis.
-OBSTACLE_RADIUS_M = 0.203       # 8 in cylinder
+OBSTACLE_RADIUS_M = 0.5      # 8 in cylinder
 ROBOT_RADIUS_M = 0.25           # G1 half-width incl. foot swing during gait
 COLLISION_DIST_M = OBSTACLE_RADIUS_M + ROBOT_RADIUS_M   # ~0.45 m: surfaces touch
 
@@ -211,17 +212,18 @@ class G1TurnWalkAutopilot(Node):
 
         # Patrol mode: instead of exiting on arrival, pick the next goal and
         # keep going. Two sources, checked in this order on each arrival:
-        #   goal_fn     -- callable() -> (x, y), e.g. a random-point sampler
+        #   goal_fn     -- callable(node) -> (x, y), e.g. a random-point
+        #                  sampler that reject-samples against
+        #                  node.obstacle_pose -- called with THIS node so it
+        #                  can see the live obstacle link, which is why the
+        #                  very first goal is resolved further down, after
+        #                  obstacle_pose is connected, not here.
         #   waypoints   -- fixed list, cycled in order
         # goal_x/goal_y still drive the control loop either way.
         self.goal_fn = goal_fn
         self.waypoints = list(waypoints) if waypoints else None
         self.patrol = patrol
         self.waypoint_idx = 0
-        if self.goal_fn is not None:
-            goal_x, goal_y = self.goal_fn()
-        elif self.waypoints:
-            goal_x, goal_y = self.waypoints[0]
 
         self.goal_x = goal_x
         self.goal_y = goal_y
@@ -252,6 +254,15 @@ class G1TurnWalkAutopilot(Node):
         self.obstacle_pose = CrazyflieLighthousePose(
             OBSTACLE_CRAZYFLIE_URI, log_period_ms=OBSTACLE_LOG_PERIOD_MS)
         self.obstacle_pose.connect()
+        time.sleep(0.5)  # let the first obstacle pose sample arrive
+
+        # Resolve the initial goal now that obstacle_pose is live, so a
+        # goal_fn sampler can reject-sample against a real obstacle fix
+        # instead of guessing blind on the very first call.
+        if self.goal_fn is not None:
+            self.goal_x, self.goal_y = self.goal_fn(self)
+        elif self.waypoints:
+            self.goal_x, self.goal_y = self.waypoints[0]
 
         self.state = 'ALIGN'
         self.arrived_ticks = 0
@@ -436,7 +447,7 @@ class G1TurnWalkAutopilot(Node):
 
     def _advance_patrol_goal(self):
         if self.goal_fn is not None:
-            self.goal_x, self.goal_y = self.goal_fn()
+            self.goal_x, self.goal_y = self.goal_fn(self)
         else:
             self.waypoint_idx = (self.waypoint_idx + 1) % len(self.waypoints)
             self.goal_x, self.goal_y = self.waypoints[self.waypoint_idx]

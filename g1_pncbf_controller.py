@@ -83,10 +83,29 @@ GOAL_TOL_M = 0.20
 ARRIVE_TICKS = 5
 RATE_HZ = 10.0
 
+# Patrol mode only: if a goal (e.g. a randomly sampled one) never arrives --
+# stuck near the arena-box edge, an unlucky QP infeasibility, etc. -- give up
+# on it after this long and pick the next one rather than waiting forever.
+PATROL_STALL_TIMEOUT_S = 20.0
+
 # How far outside the trained goal we tolerate before warning (arena metres).
 GOAL_DRIFT_WARN_M = 1.5
 # Margin inside the arena box that still counts as "in distribution".
 ARENA_MARGIN_M = 0.05
+
+# Gate the RL policy behind a simple turn-in-place at large heading error --
+# see the comment at the call site in control_loop() for why.
+PNCBF_ALIGN_TOL_RAD = math.radians(35.0)
+PNCBF_ALIGN_KP = 0.6
+
+
+def clamp_with_floor(value, floor, ceiling):
+    v = max(-ceiling, min(ceiling, value))
+    if 0.0 < v < floor:
+        return floor
+    if -floor < v < 0.0:
+        return -floor
+    return v
 
 
 class ArenaTransform:
@@ -121,8 +140,33 @@ class ArenaTransform:
 
 
 class G1PNCBFAutopilot(Node):
-    def __init__(self, goal_x, goal_y):
+    def __init__(self, goal_x, goal_y, waypoints=None, patrol=False, goal_fn=None,
+                 room_bounds=None):
         super().__init__('g1_pncbf_autopilot')
+
+        # Patrol mode: instead of exiting on arrival, pick the next goal and
+        # keep going. Two sources, checked in this order on each arrival:
+        #   goal_fn     -- callable(node) -> (x, y), e.g. a random-point
+        #                  sampler -- called with THIS node so it can see the
+        #                  live obstacle link. The initial goal is resolved
+        #                  further down, after obstacle_pose connects, not
+        #                  here -- goal_fn's first call needs it to exist.
+        #   waypoints   -- fixed list, cycled in order
+        self.goal_fn = goal_fn
+        self.waypoints = list(waypoints) if waypoints else None
+        self.patrol = patrol
+        self.waypoint_idx = 0
+
+        # Hard ROOM-FRAME safety bound, independent of the arena-in-
+        # distribution check below: that check only fires once the robot has
+        # ALREADY left the 5x5 trained box, which can be a couple of metres
+        # from any intended play area -- observed in sim to let the robot
+        # drift 2-3 m off course before holding. This one is a physical
+        # perimeter around the actual demo area; it trips first and holds
+        # before the robot gets that far. (x_min, x_max, y_min, y_max) or None
+        # to disable (matches prior behavior for a single fixed-goal run).
+        self.room_bounds = room_bounds
+
         self.goal_x = goal_x
         self.goal_y = goal_y
 
@@ -164,15 +208,29 @@ class G1PNCBFAutopilot(Node):
         self.obstacle_pose = CrazyflieLighthousePose(
             OBSTACLE_CRAZYFLIE_URI, log_period_ms=50)
         self.obstacle_pose.connect()
+        time.sleep(0.5)  # let the first obstacle pose sample arrive
+
+        # Resolve the initial goal now that obstacle_pose is live, so a
+        # goal_fn sampler can reject-sample against a real obstacle fix
+        # instead of guessing blind on the very first call.
+        if self.goal_fn is not None:
+            self.goal_x, self.goal_y = self.goal_fn(self)
+        elif self.waypoints:
+            self.goal_x, self.goal_y = self.waypoints[0]
 
         self.arrived_ticks = 0
         self.solve_ms_max = 0.0
+        self._goal_set_time = time.monotonic()
 
         self.cmd_pub = self.create_publisher(TwistStamped, '/cmd_vel', 10)
         self.timer = self.create_timer(1.0 / RATE_HZ, self.control_loop)
-        self.get_logger().info(
-            f'Targeting ({self.goal_x:.2f}, {self.goal_y:.2f}) '
-            f'with alpha={CBF_ALPHA_GAIN}')
+        self._log_target(f'with alpha={CBF_ALPHA_GAIN}')
+
+    def _log_target(self, suffix=''):
+        msg = f'>>> TARGET ({self.goal_x:+.2f}, {self.goal_y:+.2f}) <<<'
+        if suffix:
+            msg += f'  {suffix}'
+        self.get_logger().info(msg)
 
     def publish(self, vx, wz):
         msg = TwistStamped()
@@ -181,6 +239,15 @@ class G1PNCBFAutopilot(Node):
         msg.twist.linear.x = float(vx)
         msg.twist.angular.z = float(wz)
         self.cmd_pub.publish(msg)
+
+    def _advance_patrol_goal(self):
+        if self.goal_fn is not None:
+            self.goal_x, self.goal_y = self.goal_fn(self)
+        else:
+            self.waypoint_idx = (self.waypoint_idx + 1) % len(self.waypoints)
+            self.goal_x, self.goal_y = self.waypoints[self.waypoint_idx]
+        self.arrived_ticks = 0
+        self._goal_set_time = time.monotonic()
 
     def control_loop(self):
         try:
@@ -198,6 +265,18 @@ class G1PNCBFAutopilot(Node):
                                     throttle_duration_sec=2.0)
             self.publish(0.0, 0.0)
             return
+        if self.room_bounds is not None:
+            x_min, x_max, y_min, y_max = self.room_bounds
+            if not (x_min <= x <= x_max and y_min <= y <= y_max):
+                self.get_logger().error(
+                    f'Robot at ({x:.2f}, {y:.2f}) is outside the safe room '
+                    f'bound [{x_min:.1f},{x_max:.1f}] x [{y_min:.1f},{y_max:.1f}] '
+                    f'-- holding. Will not recover on its own; check the robot.',
+                    throttle_duration_sec=2.0)
+                self.publish(0.0, 0.0)
+                return
+
+        patrolling = self.patrol and (self.goal_fn is not None or self.waypoints)
 
         dist = math.hypot(self.goal_x - x, self.goal_y - y)
         if dist < GOAL_TOL_M:
@@ -206,10 +285,23 @@ class G1PNCBFAutopilot(Node):
                 self.get_logger().info(
                     f'Arrived at ({x:.2f}, {y:.2f}), dist {dist:.2f} m. '
                     f'Max QP solve {self.solve_ms_max:.1f} ms.')
+                if patrolling:
+                    self._advance_patrol_goal()
+                    self._log_target()
+                    return
                 self.timer.cancel()
                 raise SystemExit
             return
         self.arrived_ticks = 0
+
+        if (patrolling and
+                time.monotonic() - self._goal_set_time > PATROL_STALL_TIMEOUT_S):
+            self.get_logger().warn(
+                f'Goal ({self.goal_x:.2f}, {self.goal_y:.2f}) not reached '
+                f'after {PATROL_STALL_TIMEOUT_S:.0f} s -- picking a new one.')
+            self._advance_patrol_goal()
+            self._log_target()
+            return
 
         # --- 2. room -> arena ------------------------------------------------
         ox, oy = self.obstacle_pose.get_xy()
@@ -238,6 +330,25 @@ class G1PNCBFAutopilot(Node):
                 f'({TRAINED_GOAL[0]:.2f}, {TRAINED_GOAL[1]:.2f}). '
                 f'pi generalizes, V does not -- the barrier is off-distribution.',
                 throttle_duration_sec=5.0)
+
+        # Gate the RL policy behind a simple turn-in-place, like the
+        # analytic controller's ALIGN state, instead of calling it at any
+        # heading error. Observed in sim: the frozen policy does wide curved
+        # loops (not turn-then-go) when the goal is behind/to the side of
+        # the current heading -- roughly 1 m off-path before straightening
+        # out, enough to blow through a small demo box's safety margin. This
+        # bounds the heading error the policy ever sees to the gentler,
+        # mostly-straight regime it handles well.
+        bearing = math.atan2(gy - ay, gx - ax)
+        heading_err = (bearing - heading + math.pi) % (2 * math.pi) - math.pi
+        if abs(heading_err) > PNCBF_ALIGN_TOL_RAD:
+            wz = clamp_with_floor(PNCBF_ALIGN_KP * heading_err,
+                                  MIN_YAW_SPEED, MAX_YAW_SPEED)
+            self.get_logger().info(
+                f'ALIGN err {math.degrees(heading_err):+.1f} deg -> wz {wz:+.2f}',
+                throttle_duration_sec=1.0)
+            self.publish(0.0, wz)
+            return
 
         x_arena = np.array([ax, ay, heading], dtype=np.float64)
         # V is goal-conditioned; the barrier must know the goal we are driving

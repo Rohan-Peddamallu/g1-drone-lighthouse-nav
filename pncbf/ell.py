@@ -15,7 +15,6 @@ import numpy as np
 OBS_CENTER = np.array([2.5, 2.5])
 OBS_RADIUS = 0.5
 
-
 def ell(x, obs_center=OBS_CENTER, obs_radius=OBS_RADIUS):
     """POSITIVE = in collision. x: (..., 3) or (..., 2). Returns (...,)."""
     x = np.asarray(x, dtype=np.float64)
